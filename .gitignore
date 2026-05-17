@@ -1,0 +1,8 @@
+# Keep local secrets and runtime artifacts out of git.
+.env
+.venv/
+__pycache__/
+*.pyc
+decision_inbox.jsonl
+slack_events.jsonl
+*.log
