@@ -46,6 +46,7 @@ from dotenv import load_dotenv
 from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 from slack_sdk.errors import SlackApiError
+from slack_sdk.socket_mode.interval_runner import IntervalRunner
 from slack_sdk.web import WebClient
 
 load_dotenv()
@@ -73,6 +74,11 @@ DECISION_ENGINE_COMMAND = os.getenv("DECISION_ENGINE_COMMAND", "").strip()
 DECISION_ENGINE_AUTH_TOKEN = os.getenv("DECISION_ENGINE_AUTH_TOKEN", "").strip()
 DECISION_ENGINE_TIMEOUT_SECONDS = int(os.getenv("DECISION_ENGINE_TIMEOUT_SECONDS", "60"))
 THREAD_HISTORY_LIMIT = int(os.getenv("THREAD_HISTORY_LIMIT", "50"))
+BOT_SOCKET_PING_INTERVAL_SECONDS = float(os.getenv("BOT_SOCKET_PING_INTERVAL_SECONDS", "30"))
+BOT_SOCKET_RECONNECT_BACKOFF_SECONDS = float(os.getenv("BOT_SOCKET_RECONNECT_BACKOFF_SECONDS", "5"))
+BOT_HISTORY_POLL_ENABLED = os.getenv("BOT_HISTORY_POLL_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+BOT_HISTORY_POLL_INTERVAL_SECONDS = float(os.getenv("BOT_HISTORY_POLL_INTERVAL_SECONDS", "5"))
+BOT_HISTORY_POLL_STARTUP_LOOKBACK_SECONDS = float(os.getenv("BOT_HISTORY_POLL_STARTUP_LOOKBACK_SECONDS", "180"))
 
 # If the user did not wire a custom decision engine, use the bundled Hermes
 # adapter so queued Slack messages actually reach Hermes instead of falling back
@@ -367,9 +373,13 @@ def is_target_channel(channel_id: str | None) -> bool:
 
 
 def is_bot_message(event: dict[str, Any]) -> bool:
-    """Ignore bots and Slack-generated message subtypes."""
+    """Ignore this bot, other bots, and Slack-generated message subtypes."""
     subtype = event.get("subtype")
-    return bool(event.get("bot_id") or subtype in {"bot_message", "message_changed", "message_deleted"})
+    return bool(
+        event.get("bot_id")
+        or (BOT_USER_ID and event.get("user") == BOT_USER_ID)
+        or subtype in {"bot_message", "message_changed", "message_deleted"}
+    )
 
 
 def is_bot_mentioned(text: str, bot_user_id: str | None) -> bool:
@@ -851,6 +861,87 @@ def worker_loop(bot_user_id: str | None) -> None:
             work_queue.task_done()
 
 
+def install_socket_mode_resilience(handler: SocketModeHandler) -> None:
+    """Force-reconnect Socket Mode if websocket health checks fail.
+
+    The built-in Slack SDK monitor can repeatedly log BrokenPipeError from
+    websocket ping/check_state without creating a fresh endpoint. For this local
+    bot, a failed health check means the socket is stale enough to replace.
+    """
+    socket_client = handler.client
+
+    def robust_monitor_current_session() -> None:
+        if not getattr(socket_client, "current_app_monitor_started", False):
+            return
+        try:
+            current_session = getattr(socket_client, "current_session", None)
+            if current_session is not None:
+                current_session.check_state()
+
+            current_session = getattr(socket_client, "current_session", None)
+            if socket_client.auto_reconnect_enabled and (current_session is None or not current_session.is_active()):
+                log.warning("Socket Mode session is inactive; forcing reconnect")
+                socket_client.connect_to_new_endpoint(force=True)
+        except Exception as exc:
+            log.warning(
+                "Socket Mode state check failed; forcing reconnect: %s",
+                exc,
+                exc_info=log.isEnabledFor(logging.DEBUG),
+            )
+            if getattr(socket_client, "auto_reconnect_enabled", False) and not getattr(socket_client, "closed", False):
+                try:
+                    socket_client.connect_to_new_endpoint(force=True)
+                except Exception:
+                    log.exception("Socket Mode forced reconnect failed")
+
+    existing_monitor = getattr(socket_client, "current_app_monitor", None)
+    if existing_monitor is not None and existing_monitor.is_alive():
+        existing_monitor.shutdown()
+    socket_client.current_app_monitor = IntervalRunner(
+        robust_monitor_current_session,
+        BOT_SOCKET_PING_INTERVAL_SECONDS,
+    )
+    log.info(
+        "Installed resilient Socket Mode monitor: ping_interval=%ss reconnect_backoff=%ss",
+        BOT_SOCKET_PING_INTERVAL_SECONDS,
+        BOT_SOCKET_RECONNECT_BACKOFF_SECONDS,
+    )
+
+
+def create_socket_mode_handler() -> SocketModeHandler:
+    handler = SocketModeHandler(
+        app,
+        SLACK_APP_TOKEN,
+        auto_reconnect_enabled=True,
+        ping_interval=BOT_SOCKET_PING_INTERVAL_SECONDS,
+    )
+    install_socket_mode_resilience(handler)
+    return handler
+
+
+def start_socket_mode_handler_forever() -> None:
+    """Run Socket Mode with process-level restart if the handler ever exits."""
+    while True:
+        handler = create_socket_mode_handler()
+        try:
+            handler.start()
+            return
+        except KeyboardInterrupt:
+            log.info("Keyboard interrupt received; closing Socket Mode handler")
+            handler.close()
+            raise
+        except Exception:
+            log.exception(
+                "Socket Mode handler exited unexpectedly; restarting in %s seconds",
+                BOT_SOCKET_RECONNECT_BACKOFF_SECONDS,
+            )
+            try:
+                handler.close()
+            except Exception:
+                log.exception("Failed to close crashed Socket Mode handler cleanly")
+            time.sleep(BOT_SOCKET_RECONNECT_BACKOFF_SECONDS)
+
+
 app.use(slack_event_logging_middleware)
 
 
@@ -915,7 +1006,7 @@ def main() -> None:
     log.info("Worker thread started")
 
     log.info("Starting Slack Socket Mode handler; waiting for events...")
-    SocketModeHandler(app, SLACK_APP_TOKEN).start()
+    start_socket_mode_handler_forever()
 
 
 if __name__ == "__main__":

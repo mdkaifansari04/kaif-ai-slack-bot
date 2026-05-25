@@ -2,7 +2,7 @@
 
 A local Slack Socket Mode bot for macOS. It only operates in the Slack channel named `project-blt`, always responds to @mentions there, and uses smart filtering for non-mentioned channel messages. It builds a full context payload, forwards that payload to a local decision engine, then executes returned actions such as threaded Slack replies, reactions, GitHub issue creation, and GitHub PR/issue comments.
 
-The bot runs only while your Mac is awake and this Python process is running. All Slack replies are posted in threads, never as new top-level channel messages.
+The bot runs only while your Mac is awake and this Python process is running. All Slack replies are posted in threads, never as new top-level channel messages. The Socket Mode loop includes a local reconnect watchdog so dropped websocket health checks such as `BrokenPipeError` force a fresh Slack endpoint instead of leaving the bot stale.
 
 ## Files
 
@@ -80,6 +80,8 @@ DECISION_ENGINE_AUTH_TOKEN=
 ```
 
 The bot POSTs full Slack context as JSON to that endpoint.
+
+The bundled Hermes command engine (`hermes_decision_engine.py`) asks Hermes for strict JSON. If Hermes accidentally returns a plain text answer instead of JSON, the adapter wraps that text as a Slack thread reply so the bot still responds instead of silently dropping the message.
 
 Example response:
 

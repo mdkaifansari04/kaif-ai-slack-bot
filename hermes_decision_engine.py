@@ -18,6 +18,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -184,6 +185,7 @@ def call_hermes(prompt: str) -> str:
         raise RuntimeError("HERMES_COMMAND is empty")
     cmd = shlex.split(DEFAULT_HERMES_COMMAND) + [prompt]
     log(f"Running Hermes command: {DEFAULT_HERMES_COMMAND} <prompt:{len(prompt)} chars>")
+    started = time.monotonic()
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -191,11 +193,43 @@ def call_hermes(prompt: str) -> str:
         timeout=DEFAULT_TIMEOUT_SECONDS,
         check=False,
     )
+    elapsed = time.monotonic() - started
+    log(
+        "Hermes command finished: "
+        f"returncode={proc.returncode} elapsed={elapsed:.1f}s stdout_chars={len(proc.stdout or '')} stderr_chars={len(proc.stderr or '')}"
+    )
+    if proc.stderr:
+        log("Hermes stderr preview:\n" + proc.stderr[:2000])
     if proc.returncode != 0:
-        log("Hermes stderr:\n" + (proc.stderr or ""))
-        log("Hermes stdout:\n" + (proc.stdout or ""))
+        log("Hermes stdout preview:\n" + (proc.stdout or "")[:2000])
         raise RuntimeError(f"Hermes exited with code {proc.returncode}: {(proc.stderr or proc.stdout)[:1000]}")
     return proc.stdout
+
+
+def decision_from_plain_hermes_text(output: str, parse_error: Exception) -> dict[str, Any]:
+    """Use Hermes' plain-text answer as a Slack reply if it did not emit JSON.
+
+    The prompt asks for strict JSON, but this bot is deliberately dependent on
+    Hermes for the final user-facing answer. If Hermes gives a useful plain text
+    response instead of JSON, wrap that response into a thread reply rather than
+    dropping it or only reporting a parser error.
+    """
+    cleaned = strip_ansi(output).strip()
+    cleaned = re.sub(r"^```(?:text|markdown)?\s*", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    if not cleaned:
+        raise ValueError(f"Could not parse Hermes output and no plain-text fallback was available: {parse_error}")
+    if len(cleaned) > 3000:
+        cleaned = cleaned[:2997].rstrip() + "..."
+    log(f"Wrapped non-JSON Hermes output as Slack reply after parse error: {parse_error}")
+    return {"actions": [{"type": "reply", "text": cleaned}]}
+
+
+def fallback_error_decision(exc: Exception) -> dict[str, Any]:
+    text = f"I received this, but my local Hermes decision engine failed: {exc}"
+    if len(text) > 3000:
+        text = text[:2997].rstrip() + "..."
+    return {"actions": [{"type": "reply", "text": text}]}
 
 
 def main() -> None:
@@ -208,17 +242,13 @@ def main() -> None:
     prompt = build_prompt(context)
     try:
         output = call_hermes(prompt)
-        decision = normalize_decision(extract_json_object(output))
+        try:
+            decision = normalize_decision(extract_json_object(output))
+        except Exception as parse_exc:
+            decision = normalize_decision(decision_from_plain_hermes_text(output, parse_exc))
     except Exception as exc:
         log(f"Decision failed: {exc}")
-        decision = {
-            "actions": [
-                {
-                    "type": "reply",
-                    "text": f"I received this, but my local Hermes decision engine failed: {exc}",
-                }
-            ]
-        }
+        decision = fallback_error_decision(exc)
     print(json.dumps(decision, ensure_ascii=False))
 
 
